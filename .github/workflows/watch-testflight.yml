@@ -1,0 +1,311 @@
+name: Watch TestFlight (fork)
+
+# Fork-only workflow for trying the Apple Watch PR on a personal device.
+# - push to watch-testflight: unsigned Release build for a generic iOS device (no secrets).
+# - manual run with upload=false: same unsigned build.
+# - manual run with upload=true: automatic signing with an App Store Connect API key and upload to TestFlight.
+on:
+  push:
+    branches:
+      - watch-testflight
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: 'Sign with the App Store Connect API key and upload to TestFlight'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watch-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Must differ from the official com.stably.orca.mobile. The watch app, widget and app group follow it.
+  ORCA_IOS_BUNDLE_ID: com.hikaruright.orcawatchtest
+  FASTLANE_SKIP_UPDATE_CHECK: '1'
+  # Metro's release transform of the Mermaid module needs more than the default heap.
+  NODE_OPTIONS: --max-old-space-size=4096
+
+jobs:
+  unsigned-build:
+    name: Unsigned Release build (iPhone + Watch)
+    if: github.repository_owner == 'hikaruright' && !(github.event_name == 'workflow_dispatch' && inputs.upload)
+    # Standard (free for public repositories) runner with Xcode 27.1, macOS 27, arm64.
+    runs-on: xcode-27
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            config
+            mobile
+            src/packages
+            src/shared
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.1'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/setup@v2
+        with:
+          install: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Cache CocoaPods downloads
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: watch-cocoapods-v1-${{ hashFiles('mobile/pnpm-lock.yaml', 'mobile/app.json', 'mobile/plugins/**') }}
+          restore-keys: |
+            watch-cocoapods-v1-
+
+      - name: Expo prebuild
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Check bundle ids and app group
+        run: |
+          set -euo pipefail
+          want="$ORCA_IOS_BUNDLE_ID"
+          pbx=ios/Orca.xcodeproj/project.pbxproj
+          echo "PRODUCT_BUNDLE_IDENTIFIER in $pbx:"
+          grep -oE 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+' "$pbx" | sort -u
+          bad="$(grep -oE 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+' "$pbx" | sed 's/.*= //; s/"//g' | grep -vE "^${want//./\\.}(\.watchkitapp(\.needsinput)?)?$" || true)"
+          [ -z "$bad" ] || { echo "::error::Unexpected bundle ids: $bad"; exit 1; }
+          for id in "$want" "$want.watchkitapp" "$want.watchkitapp.needsinput"; do
+            grep -qE "PRODUCT_BUNDLE_IDENTIFIER = \"?${id//./\\.}\"?;" "$pbx" || { echo "::error::Missing bundle id $id"; exit 1; }
+          done
+          echo "App groups and companion ids:"
+          files="$(find ios targets -maxdepth 3 \( -name '*.entitlements' -o -name 'Info.plist' \) -not -path '*/Pods/*' | sort)"
+          grep -HE -A2 'application-groups|OrcaAppGroup|WKCompanionAppBundleIdentifier' $files | grep -E '<string>' || true
+          if grep -l 'com.stably.orca.mobile' $files "$pbx"; then
+            echo "::error::The official bundle id is still referenced"; exit 1
+          fi
+          groups="$(grep -hoE 'group\.[A-Za-z0-9.-]+' $files | sort -u)"
+          [ "$groups" = "group.$want" ] || { echo "::error::App groups are not exactly group.$want: $groups"; exit 1; }
+
+      - name: Install CocoaPods
+        working-directory: mobile/ios
+        run: pod install
+
+      - name: Build (unsigned, generic iOS device, Release)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace ios/Orca.xcworkspace \
+            -scheme Orca \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | grep -E '^(\*\*|error:|.*: error:)|warning: .*(OrcaWatch|OrcaNeedsInput)' || true
+          grep -q '\*\* BUILD SUCCEEDED \*\*' "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Check built products
+        run: |
+          set -euo pipefail
+          app="$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name 'Orca.app' -type d)"
+          test -n "$app"
+          watch_app="$(find "$app" -path '*/Watch/*.app' -maxdepth 3 -type d | head -1)"
+          test -n "$watch_app" || { echo "::error::OrcaWatch.app is not embedded in Orca.app/Watch"; exit 1; }
+          widget="$(find "$watch_app" -name '*.appex' -type d | head -1)"
+          test -n "$widget" || { echo "::error::OrcaNeedsInput.appex is not embedded in the watch app"; exit 1; }
+          for bundle in "$app" "$watch_app" "$widget"; do
+            printf '%s\t%s\t%s\n' "${bundle#$RUNNER_TEMP/dd/Build/Products/}" \
+              "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Info.plist")" \
+              "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$bundle/Info.plist")"
+          done
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+
+  testflight:
+    name: Sign and upload to TestFlight
+    # Secrets are only read by a manual run.
+    if: github.repository_owner == 'hikaruright' && github.event_name == 'workflow_dispatch' && inputs.upload
+    runs-on: xcode-27
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            config
+            mobile
+            src/packages
+            src/shared
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.1'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/setup@v2
+        with:
+          install: false
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check required secrets
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=0
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_API_KEY_P8 APPLE_TEAM_ID; do
+            if [ -z "${!name}" ]; then echo "::error::Secret $name is not set"; missing=1; fi
+          done
+          exit "$missing"
+
+      - name: Set build number
+        # TestFlight needs a new build number for every upload of the same version.
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}${{ github.run_attempt }}
+        run: |
+          node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync("app.json","utf8"));c.expo.ios.buildNumber=process.env.BUILD_NUMBER;fs.writeFileSync("app.json",JSON.stringify(c,null,2)+"\n")'
+          echo "version $(node -p 'require("./app.json").expo.version') build $BUILD_NUMBER"
+
+      - name: Cache CocoaPods downloads
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: watch-cocoapods-v1-${{ hashFiles('mobile/pnpm-lock.yaml', 'mobile/app.json', 'mobile/plugins/**') }}
+          restore-keys: |
+            watch-cocoapods-v1-
+
+      - name: Expo prebuild
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Push is optional for this test build; production matches the TestFlight/App Store profile.
+          ORCA_IOS_APS_ENVIRONMENT: production
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Check bundle ids and app group
+        run: |
+          set -euo pipefail
+          want="$ORCA_IOS_BUNDLE_ID"
+          pbx=ios/Orca.xcodeproj/project.pbxproj
+          echo "PRODUCT_BUNDLE_IDENTIFIER in $pbx:"
+          grep -oE 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+' "$pbx" | sort -u
+          bad="$(grep -oE 'PRODUCT_BUNDLE_IDENTIFIER = [^;]+' "$pbx" | sed 's/.*= //; s/"//g' | grep -vE "^${want//./\\.}(\.watchkitapp(\.needsinput)?)?$" || true)"
+          [ -z "$bad" ] || { echo "::error::Unexpected bundle ids: $bad"; exit 1; }
+          for id in "$want" "$want.watchkitapp" "$want.watchkitapp.needsinput"; do
+            grep -qE "PRODUCT_BUNDLE_IDENTIFIER = \"?${id//./\\.}\"?;" "$pbx" || { echo "::error::Missing bundle id $id"; exit 1; }
+          done
+          echo "App groups and companion ids:"
+          files="$(find ios targets -maxdepth 3 \( -name '*.entitlements' -o -name 'Info.plist' \) -not -path '*/Pods/*' | sort)"
+          grep -HE -A2 'application-groups|OrcaAppGroup|WKCompanionAppBundleIdentifier' $files | grep -E '<string>' || true
+          if grep -l 'com.stably.orca.mobile' $files "$pbx"; then
+            echo "::error::The official bundle id is still referenced"; exit 1
+          fi
+          groups="$(grep -hoE 'group\.[A-Za-z0-9.-]+' $files | sort -u)"
+          [ "$groups" = "group.$want" ] || { echo "::error::App groups are not exactly group.$want: $groups"; exit 1; }
+
+      - name: Install CocoaPods
+        working-directory: mobile/ios
+        run: pod install
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$ASC_API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/asc_api_key.p8"
+          test -s "$RUNNER_TEMP/asc_api_key.p8"
+
+      - name: Archive (automatic signing)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace ios/Orca.xcworkspace \
+            -scheme Orca \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Orca.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc_api_key.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1 || {
+              grep -E 'error:|\*\* ARCHIVE' "$RUNNER_TEMP/archive.log" | tail -40
+              exit 1
+            }
+          grep -E '\*\* ARCHIVE' "$RUNNER_TEMP/archive.log"
+
+      - name: Export and upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          plist="$RUNNER_TEMP/ExportOptions.plist"
+          /usr/libexec/PlistBuddy -c 'Add :method string app-store-connect' "$plist"
+          /usr/libexec/PlistBuddy -c 'Add :destination string upload' "$plist"
+          /usr/libexec/PlistBuddy -c 'Add :signingStyle string automatic' "$plist"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" "$plist"
+          /usr/libexec/PlistBuddy -c 'Add :manageAppVersionAndBuildNumber bool false' "$plist"
+          /usr/libexec/PlistBuddy -c 'Add :uploadSymbols bool true' "$plist"
+          xcodebuild \
+            -exportArchive \
+            -archivePath "$RUNNER_TEMP/Orca.xcarchive" \
+            -exportOptionsPlist "$plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc_api_key.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            > "$RUNNER_TEMP/export.log" 2>&1 || {
+              grep -E 'error:|\*\* EXPORT' "$RUNNER_TEMP/export.log" | tail -40
+              exit 1
+            }
+          grep -E '\*\* EXPORT|Upload succeeded|Uploaded' "$RUNNER_TEMP/export.log" || true
+
+      - name: Remove API key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/asc_api_key.p8"
